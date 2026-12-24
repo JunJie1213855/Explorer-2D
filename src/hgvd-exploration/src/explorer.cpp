@@ -16,7 +16,11 @@
 #include <geometry_msgs/msg/point.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <nav2_msgs/action/back_up.hpp>
+#include <nav2_msgs/action/drive_on_heading.hpp>
+#include <nav2_msgs/action/spin.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
+#include <lifecycle_msgs/srv/get_state.hpp>
 #include <rclcpp/create_timer.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -100,6 +104,10 @@ namespace
     bool returning;
     Handle::SharedPtr handle;
     bool canceling = false;
+    bool exploration_reached = false, stalled = false;
+    double best_distance = std::numeric_limits<double>::infinity();
+    double progress_at = 0.0;
+    std::optional<double> arrival_since = std::nullopt;
   };
 } // namespace
 
@@ -119,8 +127,24 @@ public:
     start_search_ = numeric_parameter("unknown_start_search_m", 0.25, true);
     min_distance_ = numeric_parameter("min_goal_distance_m", 0.35, true);
     switch_margin_ = numeric_parameter("goal_switch_margin_m", 1.0, true);
+    allow_goal_switching_ = declare_parameter("allow_goal_switching", false);
+    goal_min_duration_ = numeric_parameter("goal_min_duration_s", 0.0, true);
+    arrival_distance_ = numeric_parameter("exploration_arrival_distance_m", 0.10);
+    arrival_hold_ = numeric_parameter("exploration_arrival_hold_s", 1.0);
+    progress_timeout_ = numeric_parameter("exploration_progress_timeout_s", 20.0);
+    progress_distance_ = numeric_parameter("exploration_progress_distance_m", 0.05);
     goal_timeout_ = numeric_parameter("goal_timeout_s", 120.0);
     retry_delay_ = numeric_parameter("failed_goal_retry_s", 30.0);
+    recovery_enabled_ = declare_parameter("near_obstacle_recovery", false);
+    recovery_distance_ = numeric_parameter("recovery_distance_m", 0.15);
+    recovery_speed_ = numeric_parameter("recovery_speed_mps", 0.03);
+    recovery_turn_angle_ = numeric_parameter("recovery_turn_angle_rad", 0.15);
+    recovery_timeout_ = numeric_parameter("recovery_timeout_s", 10.0);
+    recovery_cooldown_ = numeric_parameter("recovery_cooldown_s", 30.0);
+    recovery_max_attempts_ = declare_parameter("recovery_max_attempts", 4);
+    if (recovery_max_attempts_ <= 0) {
+      throw std::invalid_argument("recovery_max_attempts must be positive");
+    }
     threshold_ = declare_parameter("occupied_threshold", 65);
     if (threshold_ < 1 || threshold_ > 100)
     {
@@ -134,12 +158,24 @@ public:
     cfg.spacing = numeric_parameter("frontier_spacing_m", 0.6);
     cfg.local_stride = declare_parameter("local_sample_stride", 2);
     cfg.global_stride = declare_parameter("global_sample_stride", 8);
+    cfg.min_unknown_region_cells = declare_parameter("min_unknown_region_cells", cfg.min_unknown_region_cells);
+    if (cfg.min_unknown_region_cells < 0)
+    {
+      throw std::invalid_argument("min_unknown_region_cells must be nonnegative");
+    }
     configure_timing(declare_parameter<std::string>("timing_csv", ""));
     planner_ = std::make_unique<hgvd::Planner>(cfg, timing_);
 
     if (navigation)
     {
       nav_ = rclcpp_action::create_client<Action>(this, action);
+      if (recovery_enabled_) {
+        behavior_state_ = create_client<lifecycle_msgs::srv::GetState>("behavior_server/get_state");
+        spin_ = rclcpp_action::create_client<nav2_msgs::action::Spin>(this, "spin");
+        backup_ = rclcpp_action::create_client<nav2_msgs::action::BackUp>(this, "backup");
+        forward_ = rclcpp_action::create_client<nav2_msgs::action::DriveOnHeading>(
+            this, "drive_on_heading");
+      }
     }
     auto latched = rclcpp::QoS(1).reliable().transient_local();
     auto live = rclcpp::QoS(1).best_effort().durability_volatile();
@@ -253,17 +289,48 @@ private:
       return;
     }
     const double now = get_clock()->now().seconds();
+    if (recovery_running_) {
+      if (now > recovery_deadline_ && cancel_recovery_) {
+        try {
+          cancel_recovery_();
+        } catch (const std::exception &error) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                              "Could not cancel recovery: %s", error.what());
+        }
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                            "Waiting for timed-out recovery to stop before navigating");
+      }
+      return;
+    }
+    if (active_ && active_->canceling) {
+      // Wait for the terminal action result before sending another goal or recovery.
+      return;
+    }
     if (active_)
     {
       if (active_->handle)
       {
         publish_goal(&active_->pose);
       }
-      if (active_->pose.header.frame_id != geometry_->frame ||
-          (!active_->returning && active_->map_revision != map_revision_))
+      if (active_->pose.header.frame_id != geometry_->frame)
       {
         cancel_goal();
         return;
+      }
+      // SLAM map growth changes grid indices, not the world-space Nav2 goal.
+      // Re-index the active target instead of interrupting navigation/recovery.
+      if (!active_->returning && active_->map_revision != map_revision_)
+      {
+        const auto [tx, ty] = geometry_->grid_position(
+            active_->pose.pose.position.x, active_->pose.pose.position.y);
+        const auto cell = geometry_->grid_cell(tx, ty);
+        if (!cell)
+        {
+          cancel_goal();
+          return;
+        }
+        active_->cell = *cell;
+        active_->map_revision = map_revision_;
       }
       if (now - active_->sent_at > goal_timeout_)
       {
@@ -296,16 +363,56 @@ private:
     {
       return;
     }
+    if (active_ && active_->handle && !active_->returning) {
+      const double distance = std::hypot(x - active_->pose.pose.position.x,
+                                         y - active_->pose.pose.position.y);
+      if (distance <= arrival_distance_) {
+        if (!active_->arrival_since) active_->arrival_since = now;
+        if (now - *active_->arrival_since >= arrival_hold_) {
+          active_->exploration_reached = true;
+          RCLCPP_INFO(get_logger(), "HGVD exploration point reached (distance %.3f m); canceling final alignment", distance);
+          cancel_goal();
+          return;
+        }
+      } else {
+        active_->arrival_since.reset();
+      }
+      if (active_->best_distance - distance >= progress_distance_) {
+        active_->best_distance = distance;
+        active_->progress_at = now;
+      }
+      if (now - active_->progress_at >= progress_timeout_) {
+        active_->stalled = true;
+        RCLCPP_WARN(get_logger(), "HGVD goal made no distance progress for %.1f s (remaining %.3f m); canceling and excluding", progress_timeout_, distance);
+        cancel_goal();
+        return;
+      }
+    }
     const auto [gx, gy] = geometry_->grid_position(x, y);
     const auto pose_cell = geometry_->grid_cell(gx, gy);
     const auto robot = pose_cell ? planner_->start_cell(*pose_cell, gx, gy, start_search_) : std::nullopt;
     if (!robot || !planner_->update(*robot))
     {
-      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
-                           "Robot pose is outside known traversable space");
+      const bool free_cell = pose_cell &&
+          planner_->grid()[pose_cell->y * geometry_->width + pose_cell->x] == 0;
+      if (free_cell && recovery_enabled_ && nav_) {
+        // Only recover a known-free start excluded by clearance. Unknown,
+        // occupied and out-of-map starts remain ineligible for automatic motion.
+        recover_clearance(now, planner_->obstacle_distance_m(*pose_cell));
+      } else if (free_cell) {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+                            "Robot start is below obstacle clearance; automatic recovery disabled");
+      } else {
+        RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+                            "Robot start is occupied, unknown or outside the map; recovery withheld");
+      }
       return;
     }
 
+    recovery_attempts_ = 0;
+    recovery_phase_ = 0;
+    recovery_turned_left_ = false;
+    recovery_check_progress_ = false;
     const bool anchored = *pose_cell != *robot;
     if (anchored)
     {
@@ -319,6 +426,8 @@ private:
       if (!anchored && !start_pose_)
       {
         start_pose_ = make_pose(point(x, y), yaw);
+        RCLCPP_INFO(get_logger(), "Recorded home pose (%.3f, %.3f), yaw %.3f rad in %s",
+                    x, y, yaw, geometry_->frame.c_str());
       }
       if (exploration_complete_)
       {
@@ -340,6 +449,8 @@ private:
     }
     if (active_)
     {
+      // Frontier eligibility filters new goals. An accepted target may become
+      // observed while approaching it; retain it while it remains reachable.
       if (!planner_->reachable(active_->cell))
       {
         cancel_goal();
@@ -407,7 +518,8 @@ private:
     }
     if (active_)
     {
-      if (choice != active_->cell && present - best > switch_margin_)
+      if (allow_goal_switching_ && now - active_->sent_at >= goal_min_duration_ &&
+          choice != active_->cell && present - best > switch_margin_)
       {
         cancel_goal();
       }
@@ -421,6 +533,159 @@ private:
     {
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000, "Waiting for NavigateToPose");
     }
+  }
+
+  // Collision checking and velocity output belong to Nav2 behaviors. Explorer
+  // never publishes a velocity or clears obstacles to force an escape.
+  void recover_clearance(double now, double clearance)
+  {
+    if (active_) {
+      cancel_goal();
+      return;
+    }
+    if (!behavior_active_) {
+      if (!behavior_query_pending_ && behavior_state_->service_is_ready()) {
+        behavior_query_pending_ = true;
+        behavior_state_->async_send_request(std::make_shared<lifecycle_msgs::srv::GetState::Request>(),
+          [this](rclcpp::Client<lifecycle_msgs::srv::GetState>::SharedFuture future) {
+            behavior_active_ = future.get()->current_state.id == 3;
+            behavior_query_pending_ = false;
+          });
+      }
+      return;
+    }
+    if (now < recovery_retry_at_) {
+      return;
+    }
+    // A successful translation that does not improve clearance must not keep
+    // backing parallel to a wall forever: try a checked turn/retreat instead.
+    if (recovery_check_progress_) {
+      if (clearance < recovery_start_clearance_ + 0.02) {
+        advance_recovery_phase();
+      }
+      recovery_check_progress_ = false;
+    }
+    recovery_start_clearance_ = clearance;
+    if (recovery_attempts_ >= recovery_max_attempts_) {
+      RCLCPP_WARN(get_logger(), "Near-obstacle recovery exhausted; holding position for %.1f s",
+                  recovery_cooldown_);
+      recovery_attempts_ = 0;
+      recovery_phase_ = 0;
+      recovery_turned_left_ = false;
+      recovery_retry_at_ = now + recovery_cooldown_;
+      return;
+    }
+    if (recovery_phase_ == 2 || recovery_phase_ == 5) {
+      start_turn(now, recovery_phase_ == 2);
+    } else if (recovery_phase_ == 1 || recovery_phase_ == 4 || recovery_phase_ == 7) {
+      start_recovery<nav2_msgs::action::DriveOnHeading>(forward_, now, true);
+    } else {
+      start_recovery<nav2_msgs::action::BackUp>(backup_, now, false);
+    }
+  }
+
+  void advance_recovery_phase()
+  {
+    if (recovery_phase_ == 2) {
+      recovery_phase_ = 5;  // Left turn rejected: skip its retreat candidates.
+    } else if (recovery_phase_ == 5) {
+      recovery_phase_ = 0;
+    } else {
+      recovery_phase_ = (recovery_phase_ + 1) % 8;
+    }
+  }
+
+  void start_turn(double now, bool left)
+  {
+    if (!spin_ || !spin_->action_server_is_ready()) {
+      return;
+    }
+    nav2_msgs::action::Spin::Goal goal;
+    goal.target_yaw = left ? recovery_turn_angle_ :
+        -(recovery_turned_left_ ? 2.0 : 1.0) * recovery_turn_angle_;
+    goal.time_allowance = rclcpp::Duration::from_seconds(recovery_timeout_);
+    recovery_running_ = true;
+    recovery_deadline_ = now + recovery_timeout_ + 2.0;
+    cancel_recovery_ = {};
+    ++recovery_attempts_;
+    RCLCPP_WARN(get_logger(), "Near-obstacle recovery attempt %d: %s turn %.2f rad (collision checked)",
+                recovery_attempts_, left ? "left" : "right", goal.target_yaw);
+    using SpinHandle = rclcpp_action::ClientGoalHandle<nav2_msgs::action::Spin>;
+    rclcpp_action::Client<nav2_msgs::action::Spin>::SendGoalOptions options;
+    options.goal_response_callback = [this](SpinHandle::SharedPtr handle) {
+      if (!handle) {
+        behavior_active_ = false;
+        recovery_finished(false, "turn rejected");
+        return;
+      }
+      cancel_recovery_ = [this, handle]() { spin_->async_cancel_goal(handle); };
+    };
+    options.result_callback = [this](const SpinHandle::WrappedResult &result) {
+      recovery_finished(result.code == rclcpp_action::ResultCode::SUCCEEDED, "Nav2 turn result");
+    };
+    try {
+      spin_->async_send_goal(goal, options);
+    } catch (const std::exception &error) {
+      recovery_finished(false, error.what());
+    }
+  }
+
+  template <typename Recovery>
+  void start_recovery(const typename rclcpp_action::Client<Recovery>::SharedPtr &client,
+                      double now, bool forward)
+  {
+    if (!client || !client->action_server_is_ready()) {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 5000,
+                          "Waiting for Nav2 near-obstacle recovery behavior");
+      return;
+    }
+    typename Recovery::Goal goal;
+    goal.target.x = forward ? recovery_distance_ : -recovery_distance_;
+    goal.speed = recovery_speed_;
+    goal.time_allowance = rclcpp::Duration::from_seconds(recovery_timeout_);
+    recovery_running_ = true;
+    recovery_deadline_ = now + recovery_timeout_ + 2.0;
+    cancel_recovery_ = {};
+    ++recovery_attempts_;
+    RCLCPP_WARN(get_logger(), "Near-obstacle recovery attempt %d: %s %.2f m at %.2f m/s (collision checked)",
+                recovery_attempts_, forward ? "forward" : "backup",
+                recovery_distance_, recovery_speed_);
+    using RecoveryHandle = rclcpp_action::ClientGoalHandle<Recovery>;
+    typename rclcpp_action::Client<Recovery>::SendGoalOptions options;
+    options.goal_response_callback = [this, client](typename RecoveryHandle::SharedPtr handle) {
+      if (!handle) {
+        behavior_active_ = false;
+        recovery_finished(false, "rejected");
+        return;
+      }
+      cancel_recovery_ = [client, handle]() { client->async_cancel_goal(handle); };
+    };
+    options.result_callback = [this](const typename RecoveryHandle::WrappedResult &result) {
+      recovery_finished(result.code == rclcpp_action::ResultCode::SUCCEEDED, "Nav2 result");
+    };
+    try {
+      client->async_send_goal(goal, options);
+    } catch (const std::exception &error) {
+      recovery_finished(false, error.what());
+    }
+  }
+
+  void recovery_finished(bool success, const char *detail)
+  {
+    recovery_running_ = false;
+    cancel_recovery_ = {};
+    recovery_retry_at_ = get_clock()->now().seconds() + 1.0;
+    const bool was_turn = recovery_phase_ == 2 || recovery_phase_ == 5;
+    if (success && was_turn) {
+      recovery_turned_left_ = recovery_phase_ == 2;
+      ++recovery_phase_;  // Always follow a completed turn with checked retreat.
+    } else if (!success) {
+      advance_recovery_phase();
+    } else {
+      recovery_check_progress_ = true;
+    }
+    RCLCPP_INFO(get_logger(), "Near-obstacle recovery %s: %s; rechecking map clearance",
+                success ? "succeeded" : "failed", detail);
   }
 
   Pose make_pose(const Point &position, double yaw) const
@@ -477,6 +742,7 @@ private:
         return;
       }
       active_->handle = std::move(handle);
+      active_->progress_at = get_clock()->now().seconds();
       publish_goal(&active_->pose);
       RCLCPP_INFO(get_logger(), "%s (%.3f, %.3f)", active_->returning ? "Returning to start" : "Navigating to HGVD viewpoint",
                   active_->pose.pose.position.x, active_->pose.pose.position.y);
@@ -525,7 +791,8 @@ private:
   void finish(rclcpp_action::ResultCode result, const char *detail)
   {
     const double now = get_clock()->now().seconds();
-    const bool success = result == rclcpp_action::ResultCode::SUCCEEDED;
+    const bool success = result == rclcpp_action::ResultCode::SUCCEEDED ||
+        (active_->exploration_reached && result == rclcpp_action::ResultCode::CANCELED);
     if (active_->returning)
     {
       if (success)
@@ -550,12 +817,14 @@ private:
       {
         excluded_[active_->cell] = now + 2.0;
       }
-      else if (result != rclcpp_action::ResultCode::CANCELED || !active_->canceling)
+      else if (active_->stalled || result != rclcpp_action::ResultCode::CANCELED || !active_->canceling)
       {
         excluded_[active_->cell] = now + retry_delay_;
         RCLCPP_WARN(get_logger(), "HGVD goal failed: %s (%d)", detail, int(result));
       }
     }
+    RCLCPP_INFO(get_logger(), "HGVD goal finalized: %s; selecting next exploration point",
+                success ? "reached" : (active_->stalled ? "no progress" : "ended"));
     active_.reset();
     publish_goal(nullptr);
   }
@@ -672,9 +941,25 @@ private:
 
   std::string robot_frame_;
   double period_, min_distance_, switch_margin_, goal_timeout_, retry_delay_;
+  bool allow_goal_switching_;
+  double goal_min_duration_;
+  double arrival_distance_, arrival_hold_, progress_timeout_, progress_distance_;
   double start_search_;
   int threshold_;
   bool return_enabled_;
+  bool recovery_enabled_ = false, recovery_running_ = false;
+  bool recovery_turned_left_ = false, recovery_check_progress_ = false;
+  int recovery_phase_ = 0;
+  double recovery_turn_angle_, recovery_start_clearance_ = 0.0;
+  rclcpp_action::Client<nav2_msgs::action::Spin>::SharedPtr spin_;
+  bool behavior_active_ = false, behavior_query_pending_ = false;
+  rclcpp::Client<lifecycle_msgs::srv::GetState>::SharedPtr behavior_state_;
+  int recovery_attempts_ = 0, recovery_max_attempts_ = 4;
+  double recovery_distance_, recovery_speed_, recovery_timeout_, recovery_cooldown_;
+  double recovery_retry_at_ = 0.0, recovery_deadline_ = 0.0;
+  std::function<void()> cancel_recovery_;
+  rclcpp_action::Client<nav2_msgs::action::BackUp>::SharedPtr backup_;
+  rclcpp_action::Client<nav2_msgs::action::DriveOnHeading>::SharedPtr forward_;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> timing_file_{nullptr, &std::fclose};
   hgvd::Timing timing_;
   std::unique_ptr<hgvd::Planner> planner_;
