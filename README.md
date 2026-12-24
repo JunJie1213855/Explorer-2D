@@ -4,11 +4,19 @@
 
 前沿（Frontier）是地图中已知空闲区域与未知区域的交界。探索节点根据地图选择下一个目标，由 Nav2 完成路径规划、避障和运动控制；SLAM 持续更新地图，形成探索闭环。
 
-```text
-传感器 → SLAM 建图 → 探索节点选择目标 → Nav2 导航 → 机器人运动
-                       ↑                            │
-                       └──────── 地图更新 ────────────┘
+```mermaid
+flowchart LR
+    S["传感器"] --> M["SLAM 建图"]
+    M --> E["探索节点选择目标"]
+    E --> N["Nav2 导航"]
+    N --> R["机器人运动"]
+    R --> U["地图更新"]
+    U --> E
 ```
+
+`HGVD` 在 `turtlebot` 仿真下的视频，启动脚本为`scripts/explore_hgvd_sim.sh`。
+
+https://github.com/user-attachments/assets/7e6c537b-7af0-4750-9497-c5a0a1d381ee
 
 ## 项目结构
 
@@ -112,7 +120,10 @@ source install/setup.bash
 也可以仅构建所需模块及其工作区依赖，例如：
 
 ```bash
-colcon build --symlink-install --packages-up-to explore_lite
+colcon build --symlink-install --cmake-args \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG" \
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG"
 ```
 
 ## 启动探索
@@ -168,6 +179,40 @@ ros2 launch multirobot_map_merge map_merge.launch.py
 ```
 
 地图合并需要预先启动各机器人的建图节点，并配置对应的地图命名空间和初始位姿选项。
+
+
+## turtles bot 仿真
+以 HGVD 为例，运行命令如下：
+* 在 Gazebo 中启动 TurtleBot3 世界：
+```bash
+export TURTLEBOT3_MODEL=burger
+ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py
+```
+
+* 启动 Nav2 导航栈：
+```bash
+ros2 launch nav2_bringup navigation_launch.py use_sim_time:=True
+```
+
+* 启动 SLAM Toolbox 进行建图：
+```bash
+ros2 launch slam_toolbox online_async_launch.py
+```
+
+* 启动 RViz 进行可视化：
+```bash
+ros2 launch nav2_bringup rviz_launch.py
+```
+
+* 运行探索节点：
+```bash
+ros2 launch hgvd_exploration explore.launch.py use_sim_time:=true
+```
+
+或者参考 `scripts` 目录下的启动脚本。直接运行
+```bash
+./scripts/explore_hgvd_sim.sh
+```
 
 ## 无 Gazebo 的二维矩阵测试
 

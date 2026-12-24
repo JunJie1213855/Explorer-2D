@@ -72,7 +72,7 @@ def launch_explorer(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument('params_file', default_value='',
+        DeclareLaunchArgument('params_file', default_value='src/hgvd-exploration/config/hgvd_lio_sim.yaml',
                               description='Optional HGVD ROS parameter YAML file'),
         DeclareLaunchArgument('rviz', default_value='false', choices=['true', 'false'],
                               description='Open the HGVD RViz visualization'),

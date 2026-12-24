@@ -121,7 +121,7 @@ public:
     robot_frame_ = declare_parameter<std::string>("robot_base_frame", "base_link");
     const auto action = declare_parameter<std::string>("navigate_action", "navigate_to_pose");
     const bool navigation = declare_parameter("navigation_enabled", true);
-    return_enabled_ = declare_parameter("return_to_start", false);
+    return_enabled_ = declare_parameter("return_to_start", true);
     const bool visualize = declare_parameter("visualize", true);
     period_ = numeric_parameter("planning_period_s", 0.5);
     start_search_ = numeric_parameter("unknown_start_search_m", 0.25, true);
